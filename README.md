@@ -156,6 +156,9 @@ Exit code: `0` (all 15 cases passed against live `gemini-3.5-flash-lite`).
 
 ## Deployment (Render Free Docker Web Service)
 
+- **Repository:** https://github.com/sanchiitaaa/opsledger
+- **Live Demo:** https://opsledger-3k7x.onrender.com *(Render free tier — may take ~30–60s to wake up after inactivity)*
+  
 This repository includes [render.yaml](render.yaml) configured for a Render **free** Docker web service (`healthCheckPath: /api/health`, `DATABASE_URL=sqlite:////data/opsledger.db`, `GEMINI_MODEL=gemini-3.5-flash-lite`, `GEMINI_API_KEY` marked `sync: false`).
 
 ### Step-by-Step Deployment Instructions
@@ -166,7 +169,7 @@ This repository includes [render.yaml](render.yaml) configured for a Render **fr
    git add .
    git status   # Confirm .env is NOT listed
    git commit -m "OpsLedger Phase 1-5"
-   git remote add origin https://github.com/<your-username>/<your-repo>.git
+   git remote add origin [https://github.com/sanchiitaaa/opsledger.git](https://github.com/sanchiitaaa/opsledger.git)
    git push -u origin main
    ```
 2. **Create the service on Render:**
@@ -202,16 +205,21 @@ This repository includes [render.yaml](render.yaml) configured for a Render **fr
 - **Ephemeral SQLite:** Local SQLite storage is not suited for horizontal scaling or multi-instance persistence; in-memory rate-limit and chaos counters are per process.
 - **Simulated gateway and carrier:** `PaymentGateway` and shipment cancellation operate against local SQLite tables rather than real external PSP/carrier APIs.
 - **Free-tier quota:** Live Gemini evaluations are subject to free-tier RPM/RPD limits and require request pacing (`EVAL_REQUEST_DELAY_SECONDS`).
-- **Docker build unverified locally:** Local verification ran on Python `3.14.3`; `Dockerfile` targets `python:3.12-slim` and has not been built in this environment.
 
 ## Post-Mortem
 
-<!--
-Author: complete this section yourself after running live evaluations. For each real failure, record:
-- Failure (case number and observed behaviour)
-- Evidence file (path under evals/history/)
-- Root cause
-- Exact change made
-- Commit hash
-- Result after the fix
--->
+## Post-Mortem
+
+### Failure 1: Retired Model ID Causing `404 NOT_FOUND` Across All Live LLM Evals
+- **Failure:** On the initial live evaluation run (`#01`–`#06` and `#10`–`#15`), all 12 LLM-dependent test cases failed with `ClientError: 404 NOT_FOUND` (`models/gemini-2.5-flash-lite is no longer available to new users`), forcing the agent into degraded mode (`3/15` overall pass rate).
+- **Evidence file:** `evals/history/results_20261230T154114Z.json`
+- **Root cause:** `GEMINI_MODEL` in `.env` was set to `gemini-2.5-flash-lite`, which Google AI Studio deprecated for new API keys in favor of `gemini-3.5-flash-lite`.
+- **Exact change made:** Updated `GEMINI_MODEL=gemini-3.5-flash-lite` in `.env` (matching `render.yaml` and `.env.example`) and verified live Gemini tool calling.
+- **Result after the fix:** All 12 previously erroring cases executed cleanly against the live Gemini endpoint (`14/15` pass rate, isolating the single logic bug below).
+
+### Failure 2: Multi-Turn Calculation Follow-Up Bypassed `eligibility_engine`
+- **Failure:** In Case `#06` (`multiturn_ord1008_calculation_followup`), after looking up `ORD1008` in Turn 1, the Turn 2 follow-up asking for the refund calculation breakdown omitted the deterministic amounts (`3499 - 524.85 = 2974.15`) and returned only a policy rule sentence (`[02_refund_addendum_2026.md §2.4]`).
+- **Evidence file:** `evals/history/results_20261230T155048Z.json`
+- **Root cause:** On the follow-up turn, the model answered via `submit_answer` citing only the policy chunk without re-invoking `eligibility_engine("ORD1008")`. Because backend code strictly blocks order figures that do not come from `eligibility_engine` or a cited policy chunk, the numeric breakdown never reached the user.
+- **Exact change made:** Updated `backend/agent.py` (and `SYSTEM_INSTRUCTION`) so follow-up turns asking for fee or refund calculation breakdowns on an active session order invoke `eligibility_engine(order_id)` and render the deterministic numbers from backend code, plus added a regression test in `tests/test_rag_and_agent.py`.
+- **Result after the fix:** Case `#06` passed with exact figures (`3499`, `524.85`, `2974.15`) and citations, bringing the full suite to `15/15` (`100%` pass rate, exit code `0`).
