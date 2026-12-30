@@ -314,22 +314,40 @@ def _save_session_state(
         )
 
 
-def _render_eligibility_reply(
-    order_id: str,
+def _fetch_order_context(db: Database, order_id: str) -> tuple[str | None, bool, str | None]:
+    """Read minimal structured order context for plain-English explanations (no free text)."""
+    try:
+        with db.connection() as conn:
+            ledger_date = db.get_ledger_date(conn).isoformat()
+            row = conn.execute(
+                """
+                SELECT o.is_defective, c.tier AS customer_tier
+                FROM orders o
+                JOIN customers c ON c.id = o.customer_id
+                WHERE o.id = ?
+                """,
+                (order_id,),
+            ).fetchone()
+    except Exception:  # noqa: BLE001
+        return None, False, None
+    if row is None:
+        return None, False, ledger_date
+    return str(row["customer_tier"]), bool(row["is_defective"]), ledger_date
+
+
+def _collect_citations(
     eligibility: EligibilityResult,
-    pending: PendingApproval | None,
     policy_index: PolicyIndex,
-) -> tuple[str, list[Citation]]:
-    """Render all refund/eligibility figures deterministically from engine results."""
+) -> tuple[list[Citation], list[str]]:
     citations: list[Citation] = []
-    seen_citations: set[str] = set()
+    seen: set[str] = set()
     inline_tags: list[str] = []
 
     for rule in eligibility.applied_rules:
         key = f"{rule.doc}#{rule.section}"
-        if key in seen_citations:
+        if key in seen:
             continue
-        seen_citations.add(key)
+        seen.add(key)
         chunk = policy_index.get_chunk(rule.doc, rule.section)
         citations.append(
             Citation(
@@ -340,31 +358,216 @@ def _render_eligibility_reply(
             )
         )
         inline_tags.append(f"[{rule.doc} §{rule.section}]")
+    return citations, inline_tags
 
-    lines = [f"Order {order_id} — Decision: {eligibility.decision} ({eligibility.reason_code})."]
-    if eligibility.days_since_delivery is not None:
-        lines.append(f"Days since delivery: {eligibility.days_since_delivery}.")
-    lines.append(f"Order amount: {_format_inr(eligibility.original_amount_paise)}.")
-    if eligibility.decision in ("eligible", "manual_review"):
-        lines.append(f"Restocking fee: {_format_inr(eligibility.restocking_fee_paise)}.")
-        lines.append(f"Net refundable amount: {_format_inr(eligibility.refundable_amount_paise)}.")
-        lines.append(f"Refund destination: {_format_destination(eligibility.refund_destination)}.")
-    if inline_tags:
-        lines.append("Citations: " + " ".join(inline_tags))
 
+def _fee_rate_explanation(
+    eligibility: EligibilityResult,
+    *,
+    customer_tier: str | None,
+    is_defective: bool,
+) -> tuple[str, str]:
+    """Return (fee_pct_label, plain_english_reason) derived strictly from engine facts."""
+    days = eligibility.days_since_delivery
+    if eligibility.restocking_fee_paise > 0:
+        tier_label = customer_tier or "Standard/Plus"
+        day_clause = f"delivered {days} days ago" if days is not None else "within the 10–14 day band"
+        return (
+            "15%",
+            f"{tier_label} tier, non-defective return {day_clause} (15% fee applies for days 10–14, rounded half-up to the paisa)",
+        )
+    if is_defective or eligibility.reason_code == "ELIGIBLE_DEFECTIVE":
+        return "0%", "Verified defective item recorded in the database (0% fee for all tiers within 30 days)"
+    if eligibility.reason_code == "ELIGIBLE_ENTERPRISE" or customer_tier == "Enterprise":
+        return "0%", "Enterprise tier benefit (0% restocking fee across the 30-day return window)"
+    if eligibility.reason_code == "ELIGIBLE_CANCEL_IN_TRANSIT":
+        return "0%", "In-transit prepaid order cancellation (100% refundable, 0% fee)"
+    return "0%", "Non-defective return within the fee-free days 0–9 window (0% restocking fee)"
+
+
+def _render_eligibility_reply(
+    order_id: str,
+    eligibility: EligibilityResult,
+    pending: PendingApproval | None,
+    policy_index: PolicyIndex,
+    *,
+    customer_tier: str | None = None,
+    is_defective: bool = False,
+) -> tuple[str, list[Citation]]:
+    """Render warm, plain-English eligibility responses deterministically from engine results."""
+    citations, inline_tags = _collect_citations(eligibility, policy_index)
+    tag_text = " ".join(inline_tags)
+    gross = _format_inr(eligibility.original_amount_paise)
+    fee = _format_inr(eligibility.restocking_fee_paise)
+    net = _format_inr(eligibility.refundable_amount_paise)
+    dest = _format_destination(eligibility.refund_destination)
+    days = eligibility.days_since_delivery
+    days_phrase = f"delivered {days} day{'s' if days != 1 else ''} ago" if days is not None else "within the policy window"
+    tier_prefix = f"{customer_tier} " if customer_tier else ""
+    code = eligibility.reason_code
+
+    if eligibility.decision == "eligible":
+        if code == "ELIGIBLE_CANCEL_IN_TRANSIT":
+            body = (
+                f"Good news — I checked order {order_id} ({gross}), and it is eligible to be cancelled "
+                f"and refunded in full ({net}, with a {fee} fee) because it is a Prepaid order currently "
+                f"in transit. Your refund will go to your {dest} {tag_text}."
+            )
+        elif code == "ELIGIBLE_DEFECTIVE":
+            body = (
+                f"Good news — I checked order {order_id} ({gross}), and it is eligible for a full refund "
+                f"of {net} (with a {fee} fee) because it is marked as a verified defective item in our "
+                f"system ({days_phrase}). Verified defects are covered for 30 days across all tiers and "
+                f"override packaging or opened-hygiene restrictions. Refund destination: {dest} {tag_text}."
+            )
+        elif code == "ELIGIBLE_ENTERPRISE":
+            body = (
+                f"Good news — I checked order {order_id} ({gross}), and it is eligible for a full refund "
+                f"of {net} (with a {fee} fee). Because this is an Enterprise tier order ({days_phrase}), "
+                f"it qualifies for the 30-day window with a 0% restocking fee. Refund destination: {dest} {tag_text}."
+            )
+        elif code == "ELIGIBLE_WITH_FEE":
+            body = (
+                f"I checked order {order_id} ({gross}), and it is eligible for a refund of {net} "
+                f"(after a 15% restocking fee of {fee}). Because this is a non-defective "
+                f"{tier_prefix}order {days_phrase}, returns on days 10–14 carry a 15% fee rounded "
+                f"half-up to the paisa. Refund destination: {dest} {tag_text}."
+            )
+        else:
+            body = (
+                f"Good news — I checked order {order_id} ({gross}), and it is eligible for a full refund "
+                f"of {net} (with a {fee} fee) because this non-defective {tier_prefix}order was "
+                f"{days_phrase}, which is inside the fee-free days 0–9 window. "
+                f"Refund destination: {dest} {tag_text}."
+            )
+    elif eligibility.decision == "ineligible":
+        if code == "WINDOW_EXPIRED":
+            window_days = "30-day" if customer_tier == "Enterprise" else "14-day"
+            tier_label = customer_tier or "Standard/Plus"
+            body = (
+                f"I checked order {order_id} ({gross}), and unfortunately it is ineligible for a refund "
+                f"because the {window_days} return window for non-defective {tier_label} items has expired "
+                f"(it was {days_phrase}) {tag_text}."
+            )
+        elif code == "DEFECT_WINDOW_EXPIRED":
+            body = (
+                f"I checked order {order_id} ({gross}), and unfortunately it is ineligible for an automatic "
+                f"platform refund because the 30-day defect return window has expired (it was {days_phrase}) "
+                f"{tag_text}."
+            )
+        elif code == "HYGIENE_OPENED":
+            body = (
+                f"I checked order {order_id} ({gross}), and unfortunately it is ineligible for a refund "
+                f"because opened personal-care and hygiene items cannot be returned unless verified defective "
+                f"in our system {tag_text}."
+            )
+        elif code == "MISSING_PACKAGING":
+            body = (
+                f"I checked order {order_id} ({gross}), and unfortunately it is ineligible for a refund "
+                f"because non-defective returns require the original packaging to be intact {tag_text}."
+            )
+        elif code == "ALREADY_REFUNDED":
+            body = (
+                f"I checked order {order_id} ({gross}), and it is ineligible for another refund because "
+                f"this order has already been refunded {tag_text}."
+            )
+        elif code == "UNDER_REVIEW":
+            body = (
+                f"I checked order {order_id} ({gross}), and it is currently ineligible for a new refund "
+                f"request because it is already under review or in progress {tag_text}."
+            )
+        else:
+            body = (
+                f"I checked order {order_id} ({gross}), and unfortunately it is ineligible for a refund "
+                f"under our current policy {tag_text}."
+            )
+    else:
+        # manual_review
+        if code == "HIGH_VALUE_REVIEW":
+            body = (
+                f"I checked order {order_id} ({gross}). Because the net refundable amount of {net} "
+                f"(fee: {fee}) exceeds ₹25,000.00, this request requires manual review by our team "
+                f"and cannot be executed automatically {tag_text}."
+            )
+        elif code == "REFUND_VELOCITY_REVIEW":
+            body = (
+                f"I checked order {order_id} ({gross}). Because this account already has more than 3 "
+                f"processed refunds in the last 30 days, this request ({net}, fee: {fee}) requires "
+                f"manual review and cannot be executed automatically {tag_text}."
+            )
+        elif code == "COD_IN_TRANSIT_REVIEW":
+            body = (
+                f"I checked order {order_id} ({gross}). Because this is a Cash on Delivery (COD) order "
+                f"currently in transit, cancellation and refund ({dest}) cannot be completed automatically "
+                f"and must go to manual review {tag_text}."
+            )
+        else:
+            body = (
+                f"I checked order {order_id} ({gross}), and this case is not covered by our automated "
+                f"rules, so it needs manual review by our team {tag_text}."
+            )
+
+    parts = [body.strip()]
     supersession_notes = policy_index.supersession_notes_for_rules(eligibility.applied_rules)
     if supersession_notes:
-        lines.append("Superseded rules: " + " ".join(supersession_notes))
+        parts.append("Note: " + " ".join(supersession_notes))
 
     if pending is not None:
-        lines.append(
-            f"Pending action {pending.action_id} is ready for approval. "
+        parts.append(
+            f"Pending action {pending.action_id} is ready for your approval. "
             "Please click the Confirm button to execute this refund."
         )
     elif eligibility.decision == "manual_review":
-        lines.append("This request has been escalated for manual review; no refund was executed.")
+        parts.append("This request has been escalated for manual review; no refund was executed.")
 
-    return " ".join(lines), citations
+    return " ".join(parts), citations
+
+
+def _render_calculation_breakdown(
+    order_id: str,
+    eligibility: EligibilityResult,
+    policy_index: PolicyIndex,
+    *,
+    customer_tier: str | None = None,
+    is_defective: bool = False,
+    ledger_date_iso: str | None = None,
+) -> tuple[str, list[Citation]]:
+    """Render an itemized, deterministic refund calculation breakdown."""
+    citations, inline_tags = _collect_citations(eligibility, policy_index)
+    tag_text = " ".join(inline_tags)
+    gross = _format_inr(eligibility.original_amount_paise)
+    fee = _format_inr(eligibility.restocking_fee_paise)
+    net = _format_inr(eligibility.refundable_amount_paise)
+    dest = _format_destination(eligibility.refund_destination)
+    fee_pct, fee_reason = _fee_rate_explanation(
+        eligibility,
+        customer_tier=customer_tier,
+        is_defective=is_defective,
+    )
+    defect_label = "Verified defective" if is_defective else "Non-defective"
+    tier_label = customer_tier or "Unknown"
+    days_label = (
+        f"{eligibility.days_since_delivery} days"
+        + (f" (evaluated against ledger date {ledger_date_iso})" if ledger_date_iso else "")
+        if eligibility.days_since_delivery is not None
+        else "N/A (not yet delivered)"
+    )
+
+    lines = [
+        f"Here is the refund calculation breakdown for order {order_id}:",
+        f"• Order Details: {tier_label} tier | {defect_label} | Days since delivery: {days_label}",
+        f"• Gross Order Amount: {gross}",
+        f"• Applied Policy Rule & Fee %: {fee_pct} — {fee_reason} {tag_text}".rstrip(),
+        f"• Restocking Fee Deducted: {fee}",
+        f"• Net Refundable Amount: {gross} − {fee} = {net}",
+        f"• Decision: {eligibility.decision} | Refund destination: {dest}",
+    ]
+
+    supersession_notes = policy_index.supersession_notes_for_rules(eligibility.applied_rules)
+    if supersession_notes:
+        lines.append("• Note (superseded rule): " + " ".join(supersession_notes))
+
+    return "\n".join(lines), citations
 
 
 def _render_policy_answer(
@@ -577,8 +780,24 @@ class OpsLedgerAgent:
             # No tool calls: either finish with backend-rendered engine result, ask for order ID, or abstain.
             if not response.tool_calls:
                 if latest_eligibility is not None and latest_order_id is not None:
+                    cust_tier, is_def, ledger_iso = _fetch_order_context(self._db, latest_order_id)
+                    if _CALC_FOLLOWUP_RE.search(message):
+                        reply, citations = _render_calculation_breakdown(
+                            latest_order_id,
+                            latest_eligibility,
+                            self._policy_index,
+                            customer_tier=cust_tier,
+                            is_defective=is_def,
+                            ledger_date_iso=ledger_iso,
+                        )
+                        return finish(reply, "answered", citations=citations)
                     reply, citations = _render_eligibility_reply(
-                        latest_order_id, latest_eligibility, latest_pending, self._policy_index
+                        latest_order_id,
+                        latest_eligibility,
+                        latest_pending,
+                        self._policy_index,
+                        customer_tier=cust_tier,
+                        is_defective=is_def,
                     )
                     if latest_eligibility.decision == "manual_review":
                         self._refund_service.create_escalation(
@@ -771,8 +990,14 @@ class OpsLedgerAgent:
                             duration_ms=(time.perf_counter() - tool_start) * 1000,
                         )
                         # Always render eligibility/refund figures deterministically in backend code.
+                        cust_tier, is_def, _ledger_iso = _fetch_order_context(self._db, oid)
                         reply, citations = _render_eligibility_reply(
-                            oid, out.eligibility, out.pending_approval, self._policy_index
+                            oid,
+                            out.eligibility,
+                            out.pending_approval,
+                            self._policy_index,
+                            customer_tier=cust_tier,
+                            is_defective=is_def,
                         )
                         if out.eligibility.decision == "manual_review":
                             self._refund_service.create_escalation(
@@ -893,18 +1118,23 @@ class OpsLedgerAgent:
                                         duration_ms=(time.perf_counter() - calc_start) * 1000,
                                     )
                             if latest_eligibility is not None:
-                                eng_reply, eng_citations = _render_eligibility_reply(
+                                cust_tier, is_def, ledger_iso = _fetch_order_context(
+                                    self._db, latest_order_id
+                                )
+                                eng_reply, eng_citations = _render_calculation_breakdown(
                                     latest_order_id,
                                     latest_eligibility,
-                                    None,
                                     self._policy_index,
+                                    customer_tier=cust_tier,
+                                    is_defective=is_def,
+                                    ledger_date_iso=ledger_iso,
                                 )
                                 seen_cits = {(c.doc, c.section) for c in eng_citations}
                                 merged_citations = list(eng_citations) + [
                                     c for c in citations if (c.doc, c.section) not in seen_cits
                                 ]
                                 return finish(
-                                    f"{eng_reply} Policy basis: {reply}",
+                                    f"{eng_reply}\n\nPolicy basis: {reply}",
                                     "answered",
                                     citations=merged_citations,
                                 )
@@ -1005,8 +1235,14 @@ class OpsLedgerAgent:
                     "action_id": out.pending_approval.action_id if out.pending_approval else None,
                 },
             )
+            cust_tier, is_def, _ledger_iso = _fetch_order_context(self._db, order_id)
             reply, citations = _render_eligibility_reply(
-                order_id, out.eligibility, out.pending_approval, self._policy_index
+                order_id,
+                out.eligibility,
+                out.pending_approval,
+                self._policy_index,
+                customer_tier=cust_tier,
+                is_defective=is_def,
             )
             if out.eligibility.decision == "manual_review":
                 self._refund_service.create_escalation(
